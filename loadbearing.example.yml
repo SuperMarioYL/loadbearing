@@ -1,14 +1,17 @@
 # Loadbearing config — loadbearing/config@1
 #
 # Each probe is an oracle: a shell command plus the file globs whose changes it
-# observes. `loadbearing check` runs every probe once on HEAD (the baseline),
-# then reverts a cluster in a fresh worktree and reruns only the probes whose
-# globs match the cluster's files. A cluster whose probes all still pass is
-# reported droppable.
+# observes. `loadbearing check` runs every probe once on pristine HEAD in a
+# prepared detached worktree (the baseline), then reverts a cluster in a fresh
+# worktree and reruns only the probes whose globs match the cluster's files. A
+# cluster whose probes all still pass is reported droppable.
 #
 # Verdicts are scoped to mapped probes. A droppable badge means no mapped probe
 # regressed; it is not a claim that the code is dead or that a consumer in an
 # unprobed package would survive.
+#
+# Only schema, probes, sandbox and timeout are accepted at the top level;
+# unknown keys are rejected as a config error.
 schema: loadbearing/config@1
 
 probes:
@@ -36,6 +39,8 @@ probes:
 
 # Optional: run once per sandbox worktree before any probe. Use it when the
 # worktree needs its own dependencies (npm ci, pip install -e ., go mod download).
+# It runs in the baseline worktree too, so baseline and reverted probes share
+# one environment; without it a missing dependency makes the baseline red.
 # sandbox:
 #   setup: npm ci
 

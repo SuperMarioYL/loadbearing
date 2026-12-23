@@ -17,7 +17,7 @@ A `droppable` verdict means **no probe whose globs match this cluster's files
 regressed when the cluster was reverted**. It does not mean the code is dead. A
 hunk whose only consumer lives in a file with no mapped probe — a caller in
 another package, a config, an external contract — can be droppable while its
-removal still breaks that consumer. v0.1 clusters within one file only and never
+removal still breaks that consumer. v0.2 clusters within one file only and never
 traces symbol references, so cross-file coupling is reported as a stated
 limitation, never guessed at and never claimed as covered.
 
@@ -71,9 +71,12 @@ The config entry, echoed so a report can be audited without the YAML file.
 
 ## `Baseline`
 
-Every probe runs once on pristine `HEAD` before any revert. If any probe fails,
-the run exits 3 and every cluster with a mapped probe becomes
-`unverifiable:baseline-failed`; clusters with no mapped probe stay
+Every probe runs once in a detached worktree of pristine `HEAD` before any
+revert, never in the user's checkout. When `sandbox.setup` is configured it runs
+in that baseline worktree too, so baseline and reverted probes share one
+environment; the worktree is removed afterwards unless `--keep-worktrees` is
+set. If any probe fails, the run exits 3 and every cluster with a mapped probe
+becomes `unverifiable:baseline-failed`; clusters with no mapped probe stay
 `unverifiable:no-probe`.
 
 ```json
@@ -98,8 +101,8 @@ the run exits 3 and every cluster with a mapped probe becomes
 | `probes[].run` | string | Command that ran. |
 | `probes[].exitCode` | number \| null | `null` when no status was obtained (timeout, signal, spawn failure). |
 | `probes[].timedOut` | boolean | `true` when the per-probe timeout fired. |
-| `probes[].tail` | string[]? | Last 20 lines of combined stdout/stderr, present only for a failing probe. |
-| `probes[].error` | string? | Harness-level message, e.g. `timed out after 120000 ms`. |
+| `probes[].tail` | string[]? | Last 20 lines of combined stdout/stderr, present only for a probe that did not pass. |
+| `probes[].error` | string? | Harness-level message, e.g. `timed out after 120000 ms`, `command not found (exit 127)`, or `sandbox setup failed (exit 1)`. |
 
 ## `ClusterReport`
 
@@ -129,7 +132,7 @@ One hunk cluster and the evidence for its badge.
 | --- | --- | --- |
 | `id` | string | Stable cluster id, `cluster-<n>` in first-seen diff order. When a revert forces a same-file merge, the merged cluster keeps the first cluster's id. |
 | `hunkIds` | string[] | Hunk ids such as `src/app.js#2`. More than one after a merge; empty for an `unsupported-diff` marker. |
-| `files` | string[] | Normalised paths the cluster touches. One file in v0.1, except a merge-commit marker, which lists every changed file. |
+| `files` | string[] | Normalised paths the cluster touches. One file in v0.2, except a merge-commit marker, which lists every changed file. |
 | `verdict` | `"necessary"` \| `"droppable"` \| `"unverifiable"` | The badge. |
 | `reason` | `Reason` | Why the verdict was chosen; see the enum below. |
 | `detail` | string? | Human-readable cause, present for failures and skips. |
@@ -139,14 +142,14 @@ One hunk cluster and the evidence for its badge.
 
 | Verdict | Reason | Condition |
 | --- | --- | --- |
-| `necessary` | `probe-failed` | At least one mapped probe passed at baseline and exited non-zero when the cluster was reverted. |
+| `necessary` | `probe-failed` | At least one mapped probe passed at baseline and exited non-zero (without a harness error) when the cluster was reverted. |
 | `droppable` | `probes-unaffected` | The reverse apply succeeded and every mapped probe still passed. |
 | `unverifiable` | `no-probe` | No configured probe glob matches the cluster's files. |
 | `unverifiable` | `baseline-failed` | At least one baseline probe failed, so no badge is possible. |
 | `unverifiable` | `revert-apply-failed` | `git apply -R` failed even after merging the next hunk in the same file. |
-| `unverifiable` | `probe-error` | A timeout, signal, spawn failure, or failed `sandbox.setup`. |
+| `unverifiable` | `probe-error` | A timeout, signal, spawn failure, shell exit 126/127 (command not executable or not found), or failed `sandbox.setup`. |
 | `unverifiable` | `skipped` | `--max-clusters` was reached before this cluster was judged. |
-| `unverifiable` | `unsupported-diff` | The diff can be listed but not reverse-applied or judged. v0.1 emits this for submodule pointer changes, binary files, pure renames, mode-only changes, and merge commits. |
+| `unverifiable` | `unsupported-diff` | The diff can be listed but not reverse-applied or judged. v0.2 emits this for submodule pointer changes, binary files, pure renames, pure mode-only changes, and merge commits. |
 
 `droppable` is only emitted after a clean reverse apply and a green baseline. A
 red baseline never yields a badge.
@@ -175,7 +178,7 @@ red baseline never yields a badge.
 | Code | Meaning |
 | --- | --- |
 | `0` | A report was emitted (verdicts may still be unverifiable). |
-| `1` | Config error: missing or invalid `loadbearing.yml`, bad flag value. |
+| `1` | Config error: missing or invalid config, unknown top-level key, or bad flag value. `init` also exits 1 when a supported config file already exists, when run outside the repository root, or when `package.json` is missing. |
 | `2` | Precondition failure: not a git repository, unknown base, no shared history, or a dirty working tree. |
 | `3` | Baseline failed. The report is still emitted, with mapped clusters marked `unverifiable:baseline-failed`. |
 

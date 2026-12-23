@@ -4,6 +4,44 @@ All notable changes to Loadbearing are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] — 2026-12-23
+
+Correctness and sandbox hardening for the revert-probe gate. The report schema
+and the fixture verdicts are unchanged: 3 necessary, 2 droppable, 1 unverifiable.
+
+### Fixed
+
+- **Baseline parity.** Every baseline probe now runs in a detached worktree of
+  pristine `HEAD`, prepared with `sandbox.setup` when configured, instead of in
+  the user's checkout. Missing gitignored dependencies make the baseline red
+  (exit 3, mapped clusters `unverifiable:baseline-failed`) instead of producing
+  false `necessary:probe-failed` badges, and a writing probe no longer leaves
+  the checkout dirty. Baseline worktrees are removed like cluster worktrees,
+  respecting `--keep-worktrees`.
+- **File mode and type on reverse apply.** Reassembled cluster patches keep the
+  section's `diff --git` and mode/type headers, so `git apply -R` restores
+  deleted executables as 0755 and symlinks as symlinks, and mode changes bundled
+  with content hunks survive. Pure mode-only changes remain unsupported.
+- **Harness error classification.** Shell exit codes 126/127 and spawn failures
+  are classified as `unverifiable:probe-error` instead of
+  `necessary:probe-failed`; a command that runs and exits non-zero stays
+  `necessary:probe-failed`. Unknown top-level config keys are rejected with
+  exit 1 and an error naming the key.
+- **Interrupt cleanup.** SIGINT and SIGTERM stop the active probe process group,
+  remove every worktree created by the run unless `--keep-worktrees` is set,
+  and exit with 130/143.
+- **Timeout settlement.** A timed-out probe kills its process tree and settles
+  directly instead of waiting for inherited stdio to close, so a detached
+  descendant can no longer hang `check --timeout`.
+- **Init safety.** `init` resolves the repository root, refuses to run from a
+  subdirectory (naming the root), and refuses when either `loadbearing.yml` or
+  `loadbearing.yaml` already exists instead of shadowing a hand-written config.
+
+### Documentation
+
+- Updated `README.md`, `README.zh-CN.md`, `docs/report-schema.md`,
+  `loadbearing.example.yml`, and the recorded demo to match 0.2.0 behavior.
+
 ## [0.1.0] — 2026-11-21
 
 First public release. The gate parses a diff, reverts one hunk cluster at a time
@@ -63,4 +101,5 @@ reports whether removing the cluster changed any probe outcome.
 - Added CI and a tag-driven release workflow that attaches the packed tarball
   and its SHA-256 checksum to the GitHub Release.
 
+[0.2.0]: https://github.com/SuperMarioYL/loadbearing/releases/tag/v0.2.0
 [0.1.0]: https://github.com/SuperMarioYL/loadbearing/releases/tag/v0.1.0

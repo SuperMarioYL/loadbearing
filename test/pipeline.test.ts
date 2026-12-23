@@ -1066,6 +1066,101 @@ function seedFixture(): string {
   return repo;
 }
 
+describe("init", () => {
+  it("refuses when loadbearing.yaml already exists and names that file", () => {
+    const existing = configYaml(["src/**"]);
+    const repo = makeRepo({
+      "package.json": JSON.stringify({ scripts: { test: "node -e \"process.exit(0)\"" } }),
+      "loadbearing.yaml": existing,
+    });
+
+    const result = spawnSync(process.execPath, [CLI, "init"], { cwd: repo, encoding: "utf8" });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/loadbearing\.yaml already exists/);
+    expect(existsSync(join(repo, "loadbearing.yml"))).toBe(false);
+    expect(readFileSync(join(repo, "loadbearing.yaml"), "utf8")).toBe(existing);
+  });
+
+  it("refuses an existing loadbearing.yml and writes nothing", () => {
+    const existing = configYaml(["src/**"]);
+    const repo = makeRepo({
+      "package.json": JSON.stringify({ scripts: { test: "node -e \"process.exit(0)\"" } }),
+      "loadbearing.yml": existing,
+    });
+
+    const result = spawnSync(process.execPath, [CLI, "init"], { cwd: repo, encoding: "utf8" });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/loadbearing\.yml already exists/);
+    expect(readFileSync(join(repo, "loadbearing.yml"), "utf8")).toBe(existing);
+  });
+
+  it("writes loadbearing.yml at a clean repository and check discovers it from a subdirectory", async () => {
+    const packageJson = JSON.stringify({ scripts: { test: "node test/noop.js" } });
+    const repo = makeRepo({
+      "package.json": packageJson,
+      "src/app.js": "one\n",
+      "test/noop.js": "process.exit(0);\n",
+      "packages/app/README.md": "subdir\n",
+    });
+
+    const init = spawnSync(process.execPath, [CLI, "init"], { cwd: repo, encoding: "utf8" });
+
+    expect(init.status).toBe(0);
+    expect(existsSync(join(repo, "loadbearing.yml"))).toBe(true);
+    expect(readFileSync(join(repo, "loadbearing.yml"), "utf8")).toContain("run: npm test");
+
+    git(repo, ["add", "-A"]);
+    git(repo, ["commit", "-q", "-m", "add loadbearing config"]);
+    commit(repo, { "src/app.js": "two\n" });
+
+    const fromRoot = await runCheck({ cwd: repo, base: "HEAD~1" });
+    expect(fromRoot.exitCode).toBe(0);
+    expect(fromRoot.report!.probes.map((probe) => probe.name)).toEqual(["test"]);
+
+    const fromSubdir = await runCheck({ cwd: join(repo, "packages/app"), base: "HEAD~1" });
+    expect(fromSubdir.exitCode).toBe(0);
+    expect(fromSubdir.report!.probes.map((probe) => probe.name)).toEqual(["test"]);
+    expect(fromSubdir.report!.clusters).toHaveLength(1);
+  });
+
+  it("refuses a subdirectory cwd, names the repository root and writes nothing", () => {
+    const packageJson = JSON.stringify({ scripts: { test: "node -e \"process.exit(0)\"" } });
+    const repo = makeRepo({
+      "package.json": packageJson,
+      "packages/app/package.json": packageJson,
+      "src/app.js": "one\n",
+    });
+
+    const refused = spawnSync(process.execPath, [CLI, "init"], {
+      cwd: join(repo, "packages/app"),
+      encoding: "utf8",
+    });
+
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain(repo);
+    expect(existsSync(join(repo, "loadbearing.yml"))).toBe(false);
+    expect(existsSync(join(repo, "packages/app/loadbearing.yml"))).toBe(false);
+
+    const accepted = spawnSync(process.execPath, [CLI, "init"], { cwd: repo, encoding: "utf8" });
+    expect(accepted.status).toBe(0);
+    expect(existsSync(join(repo, "loadbearing.yml"))).toBe(true);
+
+    git(repo, ["add", "-A"]);
+    git(repo, ["commit", "-q", "-m", "add loadbearing config"]);
+    commit(repo, { "src/app.js": "two\n" });
+
+    const viaConfig = spawnSync(
+      process.execPath,
+      [CLI, "check", "--base", "HEAD~1", "--config", "loadbearing.yml"],
+      { cwd: join(repo, "packages/app"), encoding: "utf8" },
+    );
+    expect(viaConfig.status).toBe(0);
+    expect(viaConfig.stdout).toContain("test");
+  });
+});
+
 describe("clusters", () => {
   it("merges a cluster with the next hunk in the same file", () => {
     const diff = [

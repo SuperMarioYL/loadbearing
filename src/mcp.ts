@@ -91,8 +91,9 @@ export async function serveMcp(cwd: string = process.cwd()): Promise<void> {
     {
       title: "Loadbearing check",
       description:
-        "Revert each hunk cluster of <base>...HEAD in a sandbox worktree and run only the probes mapped " +
-        "to its files. Returns a loadbearing/report@1 verdicts report. Never edits the branch. Verdicts are " +
+        "Run the baseline probes in a detached worktree of pristine HEAD, then revert each hunk cluster " +
+        "of <base>...HEAD in its own worktree and run only the probes mapped to its files. Never runs " +
+        "probes in or edits your checkout. Returns a loadbearing/report@1 verdicts report. Verdicts are " +
         "scoped to mapped probes: droppable means no mapped probe regressed, not that the code is dead.",
       inputSchema: TOOL_INPUT,
       outputSchema: REPORT_OUTPUT,

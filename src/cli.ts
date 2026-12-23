@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Command } from "commander";
 import { stringify } from "yaml";
 import { buildDiffClusters } from "./cluster.js";
 import { readDiff, type DiffFile } from "./diff.js";
-import { CONFIG_SCHEMA, type Probe } from "./probes.js";
+import { CONFIG_FILES, CONFIG_SCHEMA, type Probe } from "./probes.js";
 import { formatReport, reportJson } from "./report.js";
-import { isMergeCommit } from "./sandbox.js";
+import { isMergeCommit, repoRoot } from "./sandbox.js";
 import { runCheck } from "./verdict.js";
 
 const VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string })
@@ -57,7 +57,7 @@ program
 
 program
   .command("init")
-  .description("write a starter loadbearing.yml from package.json scripts")
+  .description("write a starter loadbearing.yml at the repository root from package.json scripts")
   .action(() => {
     process.exitCode = runInit();
   });
@@ -127,15 +127,30 @@ async function runCheckCommand(options: CheckCliOptions): Promise<number> {
 
 function runInit(): number {
   const cwd = process.cwd();
-  const configPath = resolve(cwd, "loadbearing.yml");
-  if (existsSync(configPath)) {
-    console.error(`loadbearing init: ${configPath} already exists`);
+  let root: string;
+  try {
+    root = repoRoot(cwd);
+  } catch {
+    console.error(`loadbearing init: ${cwd} is not inside a git repository`);
+    return 1;
+  }
+  if (canonicalPath(cwd) !== canonicalPath(root)) {
+    console.error(`loadbearing init: run init from the repository root (${root}), not ${cwd}`);
     return 1;
   }
 
-  const manifestPath = resolve(cwd, "package.json");
+  for (const name of CONFIG_FILES) {
+    const existing = resolve(root, name);
+    if (existsSync(existing)) {
+      console.error(`loadbearing init: ${existing} already exists`);
+      return 1;
+    }
+  }
+  const configPath = resolve(root, "loadbearing.yml");
+
+  const manifestPath = resolve(root, "package.json");
   if (!existsSync(manifestPath)) {
-    console.error("loadbearing init: no package.json in the current directory");
+    console.error(`loadbearing init: no package.json at the repository root (${root})`);
     return 1;
   }
 
@@ -222,6 +237,14 @@ function runDiff(base: string, json: boolean): number {
     console.log(`${file.file}  unsupported (${file.unsupported})`);
   }
   return 0;
+}
+
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
 }
 
 function describeError(error: unknown): string {

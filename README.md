@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/SuperMarioYL/loadbearing/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/SuperMarioYL/loadbearing/actions/workflows/ci.yml/badge.svg"></a>
-  <img alt="version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-e66556?style=flat-square">
+  <img alt="version 0.2.0" src="https://img.shields.io/badge/version-0.2.0-e66556?style=flat-square">
   <img alt="license MIT" src="https://img.shields.io/badge/license-MIT-e66556?style=flat-square">
   <img alt="Node 20 or newer" src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=node.js&logoColor=white">
   <img alt="MCP over stdio" src="https://img.shields.io/badge/MCP-stdio-e7b96a?style=flat-square">
@@ -60,7 +60,7 @@ two probes that observe only some of those files. Install the packed CLI (see
 
 ```console
 $ loadbearing check --base HEAD~1
-base HEAD~1  head 1c87c62  6 clusters
+base HEAD~1  head 5167186  6 clusters
 scope mapped-probes-only: a verdict covers only the probes mapped to that cluster's files
 baseline green (2 probes on HEAD)
 
@@ -100,12 +100,12 @@ changes no probe outcome. `src/app.js#2` pins rounding, so the probe fails witho
 file maps to no probe, so it gets no badge instead of a guess.
 
 - Recorded terminal session: [`docs/assets/demo.cast`](./docs/assets/demo.cast)
-  (asciinema v2, 15 seconds). Play it with
+  (asciinema v2, about 17 seconds). Play it with
   `asciinema play docs/assets/demo.cast`.
 - Exact commands, captured stdout, and the full report:
   [`docs/demo-results.json`](./docs/demo-results.json).
 - Recording script: [`docs/record-demo.sh`](./docs/record-demo.sh).
-- The recording and the block above both run the packed 0.1.0 tarball against
+- The recording and the block above both run the packed 0.2.0 tarball against
   the seeded fixture; `docs/demo-results.json` stores the exact stdout. The only
   value that changes when you reseed the fixture is the short `head` SHA.
 
@@ -121,12 +121,15 @@ file maps to no probe, so it gets no badge instead of a guess.
 
 The rules are ordered, and the order matters:
 
-1. **Baseline first.** Every configured probe runs once on pristine `HEAD`. If
-   any fails, the run exits 3 and mapped clusters become
-   `unverifiable:baseline-failed`. A red baseline never yields a badge.
+1. **Baseline first, in a sandbox.** Every configured probe runs once in a
+   detached worktree of pristine `HEAD`, prepared with `sandbox.setup` when
+   configured. The user's checkout is never used for a probe. If any probe fails,
+   the run exits 3 and mapped clusters become `unverifiable:baseline-failed`. A
+   red baseline never yields a badge.
 2. **One cluster at a time.** Each hunk starts as its own cluster. A fresh
    detached worktree is created for it; only that cluster's verbatim hunk blocks
-   are reverse-applied with `git apply -R`.
+   and the section's raw headers (so file mode and symlink type survive the
+   reverse apply) are passed to `git apply -R`.
 3. **Merge on apply failure.** If the reverse apply fails, the next hunk in the
    same file joins the cluster and the apply is retried. If the file still
    fails, the cluster is `unverifiable:revert-apply-failed`.
@@ -135,8 +138,9 @@ The rules are ordered, and the order matters:
    when reverted makes the cluster `necessary`. If every mapped probe passes,
    the cluster is `droppable`.
 5. **No oracle, no badge.** No matching probe is `unverifiable:no-probe`; a
-   timeout, signal, spawn failure, or failed `sandbox.setup` is
-   `unverifiable:probe-error`.
+   timeout, signal, spawn failure, shell exit 126/127, or failed
+   `sandbox.setup` is `unverifiable:probe-error`. A command that actually ran
+   and exited non-zero stays `necessary:probe-failed`.
 
 <p align="center">
   <picture>
@@ -149,19 +153,19 @@ The rules are ordered, and the order matters:
 The cost is one baseline suite run plus one run per judged cluster. Execution is
 sequential; `--timeout` caps each probe and `--max-clusters` marks the remainder
 `unverifiable:skipped`. The user's branch is never edited, and every worktree is
-removed, including after a failure.
+removed, including after a failure or an interrupt (SIGINT/SIGTERM).
 
 ## Installation
 
 Requirements: Node 20 or newer, `git`, and macOS or Linux. Tested on Node 22.
 
-The 0.1.0 artifact ships as a GitHub Release tarball
-(`loadbearing-gate-0.1.0.tgz`). Install it directly, or build from source:
+The 0.2.0 artifact ships as a GitHub Release tarball
+(`loadbearing-gate-0.2.0.tgz`). Install it directly, or build from source:
 
 ```console
 # from the release tarball
-curl -LO https://github.com/SuperMarioYL/loadbearing/releases/download/v0.1.0/loadbearing-gate-0.1.0.tgz
-npm install -g ./loadbearing-gate-0.1.0.tgz
+curl -LO https://github.com/SuperMarioYL/loadbearing/releases/download/v0.2.0/loadbearing-gate-0.2.0.tgz
+npm install -g ./loadbearing-gate-0.2.0.tgz
 loadbearing --version
 
 # or clone, build, and link the binary
@@ -176,7 +180,7 @@ loadbearing --version
 The package name is `loadbearing-gate`; the binary is `loadbearing`. The short
 package name belongs to an unrelated project, so the package name is scoped to
 avoid running the wrong tool. The package is not on the npm registry yet: once
-published, `npm install -g loadbearing-gate@0.1.0` will work (see the roadmap).
+published, `npm install -g loadbearing-gate@0.2.0` will work (see the roadmap).
 
 ## Quickstart
 
@@ -193,7 +197,7 @@ npm run build
 npm pack
 bash fixtures/seed-agent-pr.sh /tmp/lb-demo
 cd /tmp/lb-demo
-npx --yes "file:$OLDPWD/loadbearing-gate-0.1.0.tgz" check --base HEAD~1
+npx --yes "file:$OLDPWD/loadbearing-gate-0.2.0.tgz" check --base HEAD~1
 ```
 
 You should see `6 clusters: 3 necessary, 2 droppable, 1 unverifiable`. The
@@ -206,14 +210,17 @@ Your project needs a `package.json` with at least one of the `test`, `typecheck`
 or `lint` scripts, and a branch to compare against.
 
 ```console
-cd your-project
+cd your-project   # the repository root
 loadbearing init
 ```
 
-`init` writes `loadbearing.yml` with one probe per script it found and broad
-default globs (`src/**`, `lib/**`, `test/**`, `tests/**`), applied to every
-probe. This is the exact file `init` writes for a `package.json` with `test`,
-`typecheck`, and `lint` scripts:
+`init` writes `loadbearing.yml` at the repository root with one probe per script
+it found and broad default globs (`src/**`, `lib/**`, `test/**`, `tests/**`),
+applied to every probe. It refuses with exit 1 when run from a subdirectory
+(naming the repository root) or when `loadbearing.yml` or `loadbearing.yaml`
+already exists, so a hand-written `yaml` is never shadowed. This is the exact
+file `init` writes for a `package.json` with `test`, `typecheck`, and `lint`
+scripts:
 
 ```yaml
 # Loadbearing probes: each command is an oracle for the file globs below.
@@ -270,7 +277,7 @@ loadbearing --version
 
 | Command | What it does |
 | --- | --- |
-| `init` | Writes a starter `loadbearing.yml` from `package.json` scripts. Refuses to overwrite an existing file. |
+| `init` | Writes a starter `loadbearing.yml` at the repository root from `package.json` scripts. Refuses to run from a subdirectory and refuses when `loadbearing.yml` or `loadbearing.yaml` already exists. |
 | `diff` | Lists `file#n` hunk ids and one-hunk clusters for `<base>...HEAD`. `--json` emits `{base, files, clusters}`; sections that cannot be judged carry an `unsupported` marker. This is an inventory, not a verdict report. |
 | `check` | Runs the baseline, reverts each cluster, runs mapped probes, prints the verdict table or the `loadbearing/report@1` JSON. |
 | `mcp` | Serves `loadbearing_check` over MCP stdio. Stdout carries protocol frames only. |
@@ -285,7 +292,8 @@ loadbearing --version
 | `3` | Baseline failed. The report is still emitted. |
 
 Use `--keep-worktrees` when a reverse apply fails and you want to inspect the
-sandbox. The kept paths are printed to stderr.
+sandbox. The kept paths are printed to stderr; it is also the only way to retain
+a worktree after an interrupted run.
 
 ## Use it from a coding agent
 
@@ -321,7 +329,8 @@ the droppable hunks itself or leave them for the reviewer.
 
 `loadbearing.yml` (or `loadbearing.yaml`) is read from the repository root.
 `--config <path>` overrides the location; the path is resolved against the repo
-root.
+root. Only `schema`, `probes`, `sandbox`, and `timeout` are accepted at the top
+level; an unknown key is a config error (exit 1).
 
 ```yaml
 schema: loadbearing/config@1
@@ -356,7 +365,7 @@ timeout: 120
 | `probes[].name` | string | yes | Unique. Used to pair baseline and reverted runs. |
 | `probes[].run` | string | yes | Shell command. A typecheck is just another probe. |
 | `probes[].paths` | string[] | yes | picomatch globs, matched against the normalised diff path. At least one. |
-| `sandbox.setup` | string | no | Runs once in each worktree before probes. A failure makes the cluster `unverifiable:probe-error`. |
+| `sandbox.setup` | string | no | Runs once in the baseline and each cluster worktree before probes. A baseline setup failure exits 3; a cluster setup failure is `unverifiable:probe-error`. |
 | `timeout` | integer | no | Per-probe timeout in seconds; `--timeout` overrides it. |
 
 A glob that is too broad over-runs probes and makes the gate slower and more
@@ -413,17 +422,20 @@ file with no mapped probe — a caller in another package, a config, an external
 contract — the cluster can be droppable while its removal still breaks that
 consumer. The report says `scope: mapped-probes-only` for exactly this reason.
 
-Other limits in v0.1, stated rather than papered over:
+Other limits in v0.2, stated rather than papered over:
 
 - **Same-file clustering only.** If a single hunk will not reverse-apply, the
   next hunk in that file is merged in. Nothing is clustered across files, and
   symbol references are never traced.
 - **No auto-fix.** Loadbearing reports; it never deletes hunks, pushes a commit,
   or edits the branch.
-- **Unsupported diffs.** Binary files, pure renames, mode-only changes, and
-  submodule pointer changes are reported `unverifiable:unsupported-diff` instead
-  of being dropped; a merge commit yields one `unverifiable:unsupported-diff`
-  marker for the whole diff. An unjudgeable PR is never presented as clean.
+- **Unsupported diffs.** Binary files, pure renames, pure mode-only changes,
+  and submodule pointer changes are reported `unverifiable:unsupported-diff`
+  instead of being dropped; a merge commit yields one
+  `unverifiable:unsupported-diff` marker for the whole diff. An unjudgeable PR
+  is never presented as clean. Deleted executables and symlinks, and mode
+  changes that travel with a content hunk, keep their file type and mode through
+  the reverse apply.
 - **One run per state.** No retries, repeat runs, or flake detection. A flaky
   probe shows up as a flaky verdict.
 - **Sequential and bounded.** Cost is `clusters + 1` suite runs. `--timeout` and
@@ -431,7 +443,7 @@ Other limits in v0.1, stated rather than papered over:
 - **No probes, no signal.** A repository without meaningful probes mapped to its
   files gets `no-probe`, not an opinion. The gate degrades to a diff viewer and
   says so.
-- **Platform.** macOS and Linux; Windows worktrees are not supported in 0.1.
+- **Platform.** macOS and Linux; Windows worktrees are not supported in 0.2.
 
 ## How it differs
 
@@ -450,7 +462,7 @@ whether this diff is necessary, using the suite as the oracle it already is.
 
 ## Roadmap
 
-Candidate work, not shipped in 0.1:
+Candidate work, not shipped in 0.2:
 
 - Cross-file clustering for changes whose hunks only apply or compile together,
   with an explicit boundary in the report.
@@ -459,7 +471,7 @@ Candidate work, not shipped in 0.1:
 - Probe adapters for Jest, pytest, and `go test`, while keeping explicit globs
   as the source of truth.
 - Rename and binary support beyond reporting them as unverifiable.
-- Publishing `loadbearing-gate` to the npm registry; 0.1.0 currently ships as a
+- Publishing `loadbearing-gate` to the npm registry; 0.2.0 currently ships as a
   GitHub Release tarball.
 - Windows worktree support.
 

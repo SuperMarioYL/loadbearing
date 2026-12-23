@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Seed a small repository that looks like an agent-authored PR: three files,
 # six hunks, and a loadbearing.yml whose two probes observe only some of them.
+# The probes use only Node built-ins, so baseline and reverted worktrees need
+# no sandbox.setup and the same verdicts hold in any detached worktree.
 #
 # Usage: bash fixtures/seed-agent-pr.sh <target-dir>
 #
