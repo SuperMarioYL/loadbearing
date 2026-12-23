@@ -113,6 +113,8 @@ file maps to no probe, so it gets no badge instead of a guess.
 
 <p align="center">
   <picture>
+    <source media="(max-width: 700px) and (prefers-color-scheme: dark)" srcset="./assets/architecture-mobile-dark.svg">
+    <source media="(max-width: 700px) and (prefers-color-scheme: light)" srcset="./assets/architecture-mobile-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="./assets/architecture-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="./assets/architecture-light.svg">
     <img src="./assets/architecture-static-dark.svg" alt="Architecture: cli.ts, diff.ts, cluster.ts, sandbox.ts, probes.ts, verdict.ts and report.ts in one process, with terminal, JSON and MCP outputs." width="1200">
@@ -144,6 +146,8 @@ The rules are ordered, and the order matters:
 
 <p align="center">
   <picture>
+    <source media="(max-width: 700px) and (prefers-color-scheme: dark)" srcset="./assets/process-mobile-dark.svg">
+    <source media="(max-width: 700px) and (prefers-color-scheme: light)" srcset="./assets/process-mobile-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="./assets/process-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="./assets/process-light.svg">
     <img src="./assets/process-static-dark.svg" alt="Five stages from baseline to badge, then the fixture's six clusters: three necessary, two droppable, one unverifiable." width="1200">
@@ -410,6 +414,8 @@ integration surface.
 
 <p align="center">
   <picture>
+    <source media="(max-width: 700px) and (prefers-color-scheme: dark)" srcset="./assets/scope-mobile-dark.svg">
+    <source media="(max-width: 700px) and (prefers-color-scheme: light)" srcset="./assets/scope-mobile-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="./assets/scope-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="./assets/scope-light.svg">
     <img src="./assets/scope-static-dark.svg" alt="The mapped-probes-only boundary, with CLI, MCP, CI and probe globs inside, and unmapped cross-file consumers explicitly outside the claim." width="1200">

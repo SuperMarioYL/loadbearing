@@ -107,6 +107,8 @@ cluster-6  droppable     probes-unaffected  src/util.js#3
 
 <p align="center">
   <picture>
+    <source media="(max-width: 700px) and (prefers-color-scheme: dark)" srcset="./assets/architecture-mobile-dark.svg">
+    <source media="(max-width: 700px) and (prefers-color-scheme: light)" srcset="./assets/architecture-mobile-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="./assets/architecture-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="./assets/architecture-light.svg">
     <img src="./assets/architecture-static-dark.svg" alt="架构：同一进程内的 cli.ts、diff.ts、cluster.ts、sandbox.ts、probes.ts、verdict.ts 和 report.ts，输出到终端、JSON 与 MCP。" width="1200">
@@ -134,6 +136,8 @@ cluster-6  droppable     probes-unaffected  src/util.js#3
 
 <p align="center">
   <picture>
+    <source media="(max-width: 700px) and (prefers-color-scheme: dark)" srcset="./assets/process-mobile-dark.svg">
+    <source media="(max-width: 700px) and (prefers-color-scheme: light)" srcset="./assets/process-mobile-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="./assets/process-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="./assets/process-light.svg">
     <img src="./assets/process-static-dark.svg" alt="从基线到标记的五个阶段，以及 fixture 的六个集群：三个必要、两个可丢弃、一个无法判定。" width="1200">
@@ -388,6 +392,8 @@ glob 太宽会让探针多跑、变慢且更保守；glob 太窄会产生 `no-pr
 
 <p align="center">
   <picture>
+    <source media="(max-width: 700px) and (prefers-color-scheme: dark)" srcset="./assets/scope-mobile-dark.svg">
+    <source media="(max-width: 700px) and (prefers-color-scheme: light)" srcset="./assets/scope-mobile-light.svg">
     <source media="(prefers-color-scheme: dark)" srcset="./assets/scope-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="./assets/scope-light.svg">
     <img src="./assets/scope-static-dark.svg" alt="mapped-probes-only 的边界：CLI、MCP、CI 和探针 glob 在内部，未映射的跨文件消费者明确在声明之外。" width="1200">
