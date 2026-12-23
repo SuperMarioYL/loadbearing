@@ -3,6 +3,7 @@ import { readDiff, type DiffFile } from "./diff.js";
 import {
   failed,
   harnessError,
+  killActiveProbes,
   loadConfig,
   passed,
   probesForFiles,
@@ -56,9 +57,118 @@ export type CheckResult = {
 
 class PreconditionError extends Error {}
 
+/** Worktrees created by active runs, mapped to the repo root that owns them. */
+const liveWorktrees = new Map<Worktree, string>();
+
+function createRunWorktree(root: string): Worktree {
+  const worktree = createWorktree(root);
+  liveWorktrees.set(worktree, root);
+  return worktree;
+}
+
+function releaseWorktree(root: string, worktree: Worktree, keep: boolean): void {
+  removeWorktree(root, worktree, keep);
+  liveWorktrees.delete(worktree);
+}
+
 /**
- * Baseline once on pristine HEAD, then revert each cluster in its own worktree
- * and run only the probes mapped to its files. Never edits the user's branch.
+ * On SIGINT/SIGTERM, stop the active probe process groups and remove every
+ * worktree this run still holds before exiting with the conventional signal
+ * status. `--keep-worktrees` retains them as documented.
+ */
+function installSignalCleanup(keepWorktrees: boolean): () => void {
+  let interrupted = false;
+  const shutdown = (code: number): void => {
+    if (interrupted) return;
+    interrupted = true;
+    killActiveProbes();
+    if (!keepWorktrees) {
+      for (const [worktree, root] of liveWorktrees) removeWorktree(root, worktree, false);
+      liveWorktrees.clear();
+    }
+    process.exit(code);
+  };
+  const onSigint = (): void => shutdown(130);
+  const onSigterm = (): void => shutdown(143);
+  process.on("SIGINT", onSigint);
+  process.on("SIGTERM", onSigterm);
+  return () => {
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
+  };
+}
+
+type BaselineResult = { ok: boolean; runs: CommandRun[] };
+
+/**
+ * Run every configured probe once in a detached worktree of pristine HEAD,
+ * prepared with the same `sandbox.setup` as reverted clusters. Never runs a
+ * probe in the user's checkout.
+ */
+async function runBaseline(input: {
+  root: string;
+  config: LoadedConfig;
+  timeoutMs: number;
+  keepWorktrees: boolean;
+  keptWorktrees: string[];
+}): Promise<BaselineResult> {
+  const { root, config, timeoutMs, keepWorktrees, keptWorktrees } = input;
+  let worktree: Worktree;
+  try {
+    worktree = createRunWorktree(root);
+  } catch (error) {
+    const message = `cannot create baseline worktree: ${messageOf(error)}`;
+    return {
+      ok: false,
+      runs: config.probes.map((probe) => ({
+        name: probe.name,
+        run: probe.run,
+        exitCode: null,
+        timedOut: false,
+        durationMs: 0,
+        tail: [],
+        error: message,
+      })),
+    };
+  }
+
+  try {
+    if (config.setup !== undefined) {
+      const setup = await runProbe(
+        { name: "sandbox.setup", run: config.setup, paths: [] },
+        worktree.path,
+        timeoutMs,
+      );
+      if (!passed(setup)) {
+        const error = `sandbox setup failed (${describeRun(setup)})`;
+        return {
+          ok: false,
+          runs: config.probes.map((probe) => ({
+            name: probe.name,
+            run: probe.run,
+            exitCode: null,
+            timedOut: setup.timedOut,
+            durationMs: setup.durationMs,
+            tail: setup.tail,
+            error,
+          })),
+        };
+      }
+    }
+
+    const runs: CommandRun[] = [];
+    for (const probe of config.probes) runs.push(await runProbe(probe, worktree.path, timeoutMs));
+    return { ok: runs.every(passed), runs };
+  } finally {
+    releaseWorktree(root, worktree, keepWorktrees);
+    if (keepWorktrees) keptWorktrees.push(worktree.path);
+  }
+}
+
+/**
+ * Baseline once in a prepared worktree of pristine HEAD, then revert each
+ * cluster in its own worktree and run only the probes mapped to its files.
+ * Never edits the user's branch.
  */
 export async function runCheck(options: CheckOptions): Promise<CheckResult> {
   const cwd = options.cwd ?? process.cwd();
@@ -90,33 +200,36 @@ export async function runCheck(options: CheckOptions): Promise<CheckResult> {
   }
 
   const clusters = buildDiffClusters(files, { mergeCommit: isMergeCommit(root, "HEAD") });
-
-  const baselineRuns: CommandRun[] = [];
-  for (const probe of config.probes) baselineRuns.push(await runProbe(probe, root, timeoutMs));
-  const baselineOk = baselineRuns.every(passed);
-
+  const keepWorktrees = options.keepWorktrees === true;
   const reported: ClusterReport[] = [];
   const keptWorktrees: string[] = [];
   let exitCode: 0 | 3 = 0;
 
-  if (!baselineOk) {
-    exitCode = 3;
-    for (const cluster of clusters) {
-      reported.push(classifyWithoutBaseline(cluster, config.probes, baselineRuns));
+  const uninstall = installSignalCleanup(keepWorktrees);
+  let baseline: BaselineResult;
+  try {
+    baseline = await runBaseline({ root, config, timeoutMs, keepWorktrees, keptWorktrees });
+    if (!baseline.ok) {
+      exitCode = 3;
+      for (const cluster of clusters) {
+        reported.push(classifyWithoutBaseline(cluster, config.probes, baseline.runs));
+      }
+    } else {
+      await judgeClusters({
+        root,
+        files,
+        config,
+        clusters,
+        baselineRuns: baseline.runs,
+        timeoutMs,
+        keepWorktrees,
+        maxClusters: options.maxClusters,
+        reported,
+        keptWorktrees,
+      });
     }
-  } else {
-    await judgeClusters({
-      root,
-      files,
-      config,
-      clusters,
-      baselineRuns,
-      timeoutMs,
-      keepWorktrees: options.keepWorktrees === true,
-      maxClusters: options.maxClusters,
-      reported,
-      keptWorktrees,
-    });
+  } finally {
+    uninstall();
   }
 
   const report: Report = {
@@ -127,7 +240,7 @@ export async function runCheck(options: CheckOptions): Promise<CheckResult> {
     scope: REPORT_SCOPE,
     generatedAt: new Date().toISOString(),
     probes: config.probes,
-    baseline: { ok: baselineOk, probes: baselineRuns.map(baselineEvidence) },
+    baseline: { ok: baseline.ok, probes: baseline.runs.map(baselineEvidence) },
     clusters: reported,
     summary: summarise(reported),
   };
@@ -200,7 +313,7 @@ async function judgeClusters(input: JudgeInput): Promise<void> {
     let current = cluster;
     let worktree: Worktree;
     try {
-      worktree = createWorktree(root);
+      worktree = createRunWorktree(root);
     } catch (error) {
       reported.push({
         id: cluster.id,
@@ -247,17 +360,17 @@ async function judgeClusters(input: JudgeInput): Promise<void> {
           const mappedNow = probesForFiles(config.probes, current.files);
           for (const probe of mappedNow) runs.push(await runProbe(probe, worktree.path, timeoutMs));
 
-          const regression = runs.find(failed);
           const broken = runs.find(harnessError);
+          const regression = runs.find(failed);
 
-          if (regression !== undefined) {
-            verdict = "necessary";
-            reason = "probe-failed";
-            detail = `${regression.name} exited ${regression.exitCode} while reverted`;
-          } else if (broken !== undefined) {
+          if (broken !== undefined) {
             verdict = "unverifiable";
             reason = "probe-error";
             detail = `${broken.name}: ${broken.error ?? "no exit status"}`;
+          } else if (regression !== undefined) {
+            verdict = "necessary";
+            reason = "probe-failed";
+            detail = `${regression.name} exited ${regression.exitCode} while reverted`;
           } else {
             verdict = "droppable";
             reason = "probes-unaffected";
@@ -265,7 +378,7 @@ async function judgeClusters(input: JudgeInput): Promise<void> {
         }
       }
     } finally {
-      removeWorktree(root, worktree, input.keepWorktrees);
+      releaseWorktree(root, worktree, input.keepWorktrees);
       if (input.keepWorktrees) keptWorktrees.push(worktree.path);
     }
 

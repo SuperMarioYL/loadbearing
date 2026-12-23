@@ -80,9 +80,11 @@ export function dirtyEntries(root: string): string[] {
 }
 
 /**
- * Assemble the reverse patch for one cluster: the verbatim `---`/`+++` headers
- * plus only the selected hunk blocks. Headers are kept as git emitted them so
- * quoted paths still apply.
+ * Assemble the reverse patch for one cluster: the section's raw headers
+ * (`diff --git`, mode/type lines, `index`) followed by the verbatim `---`/`+++`
+ * headers and only the selected hunk blocks. Keeping the raw headers lets
+ * `git apply -R` restore the exact file type and mode; keeping the `---`/`+++`
+ * headers as git emitted them lets quoted paths still apply.
  */
 export function buildClusterPatch(files: readonly DiffFile[], hunkIds: readonly string[]): string {
   const wanted = new Set(hunkIds);
@@ -91,6 +93,7 @@ export function buildClusterPatch(files: readonly DiffFile[], hunkIds: readonly 
   for (const file of files) {
     const hunks = file.hunks.filter((hunk) => wanted.has(hunk.id));
     if (hunks.length === 0) continue;
+    for (const header of file.rawHeaders) blocks.push(`${header}\n`);
     blocks.push(`--- ${file.oldHeader}\n+++ ${file.newHeader}\n`);
     for (const hunk of hunks) blocks.push(hunk.patch);
   }

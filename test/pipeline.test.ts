@@ -1,16 +1,31 @@
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import picomatch from "picomatch";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildDiffClusters, mergeWithNextInFile } from "../src/cluster";
 import { normaliseDiffPath, parseDiff, readDiff } from "../src/diff";
-import { buildClusterPatch } from "../src/sandbox";
+import { failed, harnessError, loadConfig, runCommand } from "../src/probes";
+import { applyReverse, buildClusterPatch, createWorktree, removeWorktree } from "../src/sandbox";
 import { runCheck } from "../src/verdict";
 
 const repos: string[] = [];
 const FIXTURE = join(process.cwd(), "fixtures", "seed-agent-pr.sh");
+const CLI = join(process.cwd(), "dist", "cli.js");
 
 afterEach(() => {
   for (const repo of repos.splice(0)) rmSync(repo, { recursive: true, force: true });
@@ -543,6 +558,507 @@ describe("check", () => {
   );
 });
 
+describe("cluster patches", () => {
+  it("restores deleted executables, symlinks, regular files and mode changes on reverse apply", () => {
+    const repo = makeRepo({
+      "bin/tool.sh": "#!/bin/sh\necho hi\n",
+      "src/gone.txt": "gone\n",
+      "src/mode.sh": "one\n",
+    });
+    chmodSync(join(repo, "bin/tool.sh"), 0o755);
+    symlinkSync("tool.sh", join(repo, "bin/alias.sh"));
+    git(repo, ["add", "-A"]);
+    git(repo, ["commit", "-q", "--amend", "--no-edit"]);
+
+    rmSync(join(repo, "bin/tool.sh"));
+    rmSync(join(repo, "bin/alias.sh"));
+    rmSync(join(repo, "src/gone.txt"));
+    chmodSync(join(repo, "src/mode.sh"), 0o755);
+    writeFileSync(join(repo, "src/mode.sh"), "one\ntwo\n");
+    git(repo, ["add", "-A"]);
+    git(repo, ["commit", "-q", "-m", "pr"]);
+
+    const files = readDiff("HEAD~1", repo);
+    const clusters = buildDiffClusters(files);
+    const patchFor = (file: string): string =>
+      buildClusterPatch(files, clusters.find((cluster) => cluster.files[0] === file)!.hunkIds);
+
+    const toolPatch = patchFor("bin/tool.sh");
+    expect(toolPatch).toContain("diff --git a/bin/tool.sh b/bin/tool.sh\n");
+    expect(toolPatch).toContain("deleted file mode 100755\n");
+    expect(toolPatch).toContain("--- a/bin/tool.sh\n+++ /dev/null\n");
+    expect(patchFor("bin/alias.sh")).toContain("deleted file mode 120000\n");
+    expect(patchFor("src/gone.txt")).toContain("deleted file mode 100644\n");
+    expect(patchFor("src/mode.sh")).toContain("old mode 100644\n");
+    expect(patchFor("src/mode.sh")).toContain("new mode 100755\n");
+
+    const worktree = createWorktree(repo);
+    try {
+      for (const cluster of clusters) {
+        const applied = applyReverse(worktree.path, buildClusterPatch(files, cluster.hunkIds));
+        expect(applied.ok).toBe(true);
+      }
+      expect(statSync(join(worktree.path, "bin/tool.sh")).mode & 0o777).toBe(0o755);
+      expect(lstatSync(join(worktree.path, "bin/alias.sh")).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(join(worktree.path, "bin/alias.sh"))).toBe("tool.sh");
+      expect(statSync(join(worktree.path, "src/gone.txt")).mode & 0o777).toBe(0o644);
+      expect(statSync(join(worktree.path, "src/mode.sh")).mode & 0o777).toBe(0o644);
+      expect(readFileSync(join(worktree.path, "src/mode.sh"), "utf8")).toBe("one\n");
+    } finally {
+      removeWorktree(repo, worktree, false);
+    }
+  });
+});
+
+describe("baseline worktree", () => {
+  it("reports baseline-failed instead of necessary when the worktree lacks gitignored dependencies", async () => {
+    const config = makeConfig([{ name: "test", run: "npm test", paths: ["src/**"] }]);
+    const repo = makeRepo({
+      ".gitignore": "node_modules/\n",
+      "loadbearing.yml": config,
+      "package.json": JSON.stringify({ name: "fixture", version: "0.0.0", scripts: { test: "checktest" } }),
+      "src/app.js": "one\n",
+    });
+    mkdirSync(join(repo, "node_modules", ".bin"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", ".bin", "checktest"), "#!/bin/sh\nexit 0\n");
+    chmodSync(join(repo, "node_modules", ".bin", "checktest"), 0o755);
+    commit(repo, { "src/app.js": "one\n// comment only\n" });
+
+    const isolated = mkdtempSync(join(tmpdir(), "loadbearing-tmp-"));
+    repos.push(isolated);
+    const result = await withTmpdir(isolated, () => runCheck({ cwd: repo, base: "HEAD~1" }));
+
+    expect(result.exitCode).toBe(3);
+    expect(result.report!.baseline.ok).toBe(false);
+    expect(result.report!.baseline.probes[0]).toMatchObject({ name: "test", exitCode: 127 });
+    expect(result.report!.summary).toMatchObject({ necessary: 0, droppable: 0, unverifiable: 1 });
+    expect(result.report!.clusters[0]).toMatchObject({
+      files: ["src/app.js"],
+      verdict: "unverifiable",
+      reason: "baseline-failed",
+    });
+    // The checkout's gitignored dependency and working tree are untouched.
+    expect(existsSync(join(repo, "node_modules", ".bin", "checktest"))).toBe(true);
+    expect(execFileSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf8" })).toBe("");
+    expect(sandboxDirs(isolated)).toEqual([]);
+    expect(registeredWorktrees(repo)).toHaveLength(1);
+  }, 30_000);
+
+  it("shares sandbox.setup between baseline and reverted worktrees", async () => {
+    const setup = 'cp -R "$(git rev-parse --git-common-dir)/../node_modules" node_modules';
+    const config = makeConfig(
+      [{ name: "test", run: "npm test", paths: ["src/**"] }],
+      setup,
+    );
+    const repo = makeRepo({
+      ".gitignore": "node_modules/\n",
+      "loadbearing.yml": config,
+      "package.json": JSON.stringify({ name: "fixture", version: "0.0.0", scripts: { test: "checktest" } }),
+      "src/app.js": "one\n",
+    });
+    mkdirSync(join(repo, "node_modules", ".bin"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", ".bin", "checktest"), "#!/bin/sh\nexit 0\n");
+    chmodSync(join(repo, "node_modules", ".bin", "checktest"), 0o755);
+    commit(repo, { "src/app.js": "one\n// comment only\n" });
+
+    const result = await runCheck({ cwd: repo, base: "HEAD~1" });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.report!.baseline.ok).toBe(true);
+    expect(result.report!.baseline.probes[0]).toMatchObject({ name: "test", exitCode: 0 });
+    expect(result.report!.clusters[0]).toMatchObject({
+      files: ["src/app.js"],
+      verdict: "droppable",
+      reason: "probes-unaffected",
+      probes: [{ name: "test", baselineExitCode: 0, revertedExitCode: 0 }],
+    });
+  }, 30_000);
+
+  it("keeps a fresh clone's baseline green when sandbox.setup provisions dependencies", async () => {
+    const config = makeConfig(
+      [{ name: "test", run: "npm test", paths: ["src/**"] }],
+      "mkdir -p node_modules && echo ok > node_modules/dep.txt",
+    );
+    const repo = makeRepo({
+      "loadbearing.yml": config,
+      "package.json": JSON.stringify({ name: "fresh", version: "0.0.0", scripts: { test: "node test.js" } }),
+      "test.js": "process.exit(require('node:fs').existsSync('node_modules/dep.txt') ? 0 : 1);\n",
+      "src/app.js": "one\n",
+    });
+    commit(repo, { "src/app.js": "one\n// comment only\n" });
+
+    const result = await runCheck({ cwd: repo, base: "HEAD~1" });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.report!.baseline.ok).toBe(true);
+    expect(result.report!.clusters[0]).toMatchObject({ verdict: "droppable", reason: "probes-unaffected" });
+  }, 30_000);
+
+  it("never runs probes in the user's checkout and leaves it clean", async () => {
+    const config = makeConfig([{ name: "write", run: "echo x >> src/app.js", paths: ["src/**"] }]);
+    const repo = makeRepo({ "loadbearing.yml": config, "src/app.js": "one\n" });
+    commit(repo, { "src/app.js": "one\n// pr\n" });
+    const original = readFileSync(join(repo, "src/app.js"), "utf8");
+
+    const first = await runCheck({ cwd: repo, base: "HEAD~1" });
+    expect(first.exitCode).toBe(0);
+    expect(readFileSync(join(repo, "src/app.js"), "utf8")).toBe(original);
+    expect(execFileSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf8" })).toBe("");
+
+    const second = await runCheck({ cwd: repo, base: "HEAD~1" });
+    expect(second.exitCode).toBe(0);
+    expect(second.report!.summary).toEqual({ total: 1, necessary: 0, droppable: 1, unverifiable: 0 });
+  }, 30_000);
+
+  it("retains baseline and cluster worktrees only with --keep-worktrees", async () => {
+    const config = makeConfig([{ name: "noop", run: 'node -e "process.exit(0)"', paths: ["src/**"] }]);
+    const repo = makeRepo({ "loadbearing.yml": config, "src/app.js": "one\n" });
+    commit(repo, { "src/app.js": "one\n// pr\n" });
+    const isolated = mkdtempSync(join(tmpdir(), "loadbearing-tmp-"));
+    repos.push(isolated);
+
+    const result = await withTmpdir(isolated, () =>
+      runCheck({ cwd: repo, base: "HEAD~1", keepWorktrees: true }),
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(result.keptWorktrees).toHaveLength(2);
+    for (const path of result.keptWorktrees!) expect(existsSync(path)).toBe(true);
+    expect(sandboxDirs(isolated)).toHaveLength(2);
+    expect(registeredWorktrees(repo)).toHaveLength(3);
+
+    for (const path of result.keptWorktrees!) {
+      removeWorktree(repo, { path, parent: dirname(path) }, false);
+    }
+    expect(sandboxDirs(isolated)).toEqual([]);
+    expect(registeredWorktrees(repo)).toHaveLength(1);
+  }, 30_000);
+});
+
+describe("check amendments", () => {
+  it("badges deleted executables and symlinks droppable and a mode change necessary", async () => {
+    const config = makeConfig([
+      {
+        name: "tool",
+        run: 'if [ -e bin/tool.sh ]; then [ -x bin/tool.sh ] && [ "$(bin/tool.sh)" = hi ]; fi',
+        paths: ["bin/tool.sh"],
+      },
+      {
+        name: "alias",
+        run: 'if [ -e bin/alias.sh ]; then [ -L bin/alias.sh ] && [ "$(readlink bin/alias.sh)" = tool.sh ]; fi',
+        paths: ["bin/alias.sh"],
+      },
+      {
+        name: "plain",
+        run: "if [ -e src/gone.txt ]; then [ -f src/gone.txt ] && [ ! -L src/gone.txt ]; fi",
+        paths: ["src/gone.txt"],
+      },
+      { name: "mode", run: "test -x src/mode.sh", paths: ["src/mode.sh"] },
+    ]);
+    const repo = makeRepo({
+      "loadbearing.yml": config,
+      "bin/tool.sh": "#!/bin/sh\necho hi\n",
+      "src/gone.txt": "gone\n",
+      "src/mode.sh": "one\n",
+    });
+    chmodSync(join(repo, "bin/tool.sh"), 0o755);
+    symlinkSync("tool.sh", join(repo, "bin/alias.sh"));
+    git(repo, ["add", "-A"]);
+    git(repo, ["commit", "-q", "--amend", "--no-edit"]);
+
+    rmSync(join(repo, "bin/tool.sh"));
+    rmSync(join(repo, "bin/alias.sh"));
+    rmSync(join(repo, "src/gone.txt"));
+    chmodSync(join(repo, "src/mode.sh"), 0o755);
+    writeFileSync(join(repo, "src/mode.sh"), "one\ntwo\n");
+    git(repo, ["add", "-A"]);
+    git(repo, ["commit", "-q", "-m", "pr"]);
+
+    const result = await runCheck({ cwd: repo, base: "HEAD~1" });
+
+    expect(result.exitCode).toBe(0);
+    const byFile = new Map(result.report!.clusters.map((cluster) => [cluster.files[0], cluster]));
+    expect(byFile.get("bin/tool.sh")).toMatchObject({ verdict: "droppable", reason: "probes-unaffected" });
+    expect(byFile.get("bin/alias.sh")).toMatchObject({ verdict: "droppable", reason: "probes-unaffected" });
+    expect(byFile.get("src/gone.txt")).toMatchObject({ verdict: "droppable", reason: "probes-unaffected" });
+    expect(byFile.get("src/mode.sh")).toMatchObject({ verdict: "necessary", reason: "probe-failed" });
+    for (const cluster of result.report!.clusters) {
+      expect(cluster.probes.every((probe) => probe.baselineExitCode === 0)).toBe(true);
+    }
+  }, 30_000);
+
+  it("reports a reverted probe that exits 127 as unverifiable:probe-error", async () => {
+    const config = makeConfig([{ name: "gate", run: "./src/gate.sh", paths: ["src/**"] }]);
+    const repo = makeRepo({ "loadbearing.yml": config, "src/app.js": "one\n" });
+    writeFiles(repo, { "src/gate.sh": "#!/bin/sh\nexit 0\n" });
+    chmodSync(join(repo, "src/gate.sh"), 0o755);
+    git(repo, ["add", "-A"]);
+    git(repo, ["commit", "-q", "-m", "add gate"]);
+
+    const result = await runCheck({ cwd: repo, base: "HEAD~1" });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.report!.baseline.ok).toBe(true);
+    expect(result.report!.clusters).toHaveLength(1);
+    expect(result.report!.clusters[0]).toMatchObject({
+      files: ["src/gate.sh"],
+      verdict: "unverifiable",
+      reason: "probe-error",
+    });
+    expect(result.report!.clusters[0]!.detail).toMatch(/127/);
+  }, 30_000);
+
+  it("reports a reverted probe that exits 126 as unverifiable:probe-error", async () => {
+    const config = makeConfig([{ name: "noexec", run: "node probe.js", paths: ["src/**"] }]);
+    const repo = makeRepo({
+      "loadbearing.yml": config,
+      "probe.js": [
+        "const fs = require('node:fs');",
+        "const text = fs.readFileSync('src/app.js', 'utf8');",
+        "process.exit(text.includes('new') ? 0 : 126);",
+        "",
+      ].join("\n"),
+      "src/app.js": "old\n",
+    });
+    commit(repo, { "src/app.js": "new\n" });
+
+    const result = await runCheck({ cwd: repo, base: "HEAD~1" });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.report!.baseline.ok).toBe(true);
+    expect(result.report!.clusters[0]).toMatchObject({ verdict: "unverifiable", reason: "probe-error" });
+  }, 30_000);
+
+  it("rejects unknown top-level config keys and keeps accepted keys loading", async () => {
+    const typo = [
+      "schema: loadbearing/config@1",
+      'setup: node -e "process.exit(0)"',
+      "probes:",
+      "  - name: noop",
+      '    run: node -e "process.exit(0)"',
+      "    paths:",
+      "      - src/**",
+      "",
+    ].join("\n");
+    const repo = makeRepo({ "loadbearing.yml": typo, "src/app.js": "one\n" });
+    commit(repo, { "src/app.js": "one\n// pr\n" });
+
+    const rejected = await runCheck({ cwd: repo, base: "HEAD~1" });
+    expect(rejected.exitCode).toBe(1);
+    expect(rejected.report).toBeUndefined();
+    expect(rejected.error).toMatch(/unknown top-level key "setup"/);
+
+    const accepted = makeConfig(
+      [{ name: "noop", run: 'node -e "process.exit(0)"', paths: ["src/**"] }],
+      'node -e "process.exit(0)"',
+    );
+    const goodRepo = makeRepo({ "loadbearing.yml": accepted, "src/app.js": "one\n" });
+    commit(goodRepo, { "src/app.js": "one\n// pr\n" });
+    const loaded = await runCheck({ cwd: goodRepo, base: "HEAD~1" });
+    expect(loaded.exitCode).toBe(0);
+    expect(loaded.report!.clusters[0]).toMatchObject({ verdict: "droppable", reason: "probes-unaffected" });
+
+    const example = loadConfig(process.cwd(), "loadbearing.example.yml");
+    expect(example.probes.map((probe) => probe.name)).toEqual(["test", "typecheck", "lint"]);
+  });
+
+  it("classifies harness exits and spawn failures separately from a genuine failure", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "loadbearing-cmd-"));
+    repos.push(dir);
+
+    const notFound = await runCommand("missing", "definitely-not-a-loadbearing-command", dir, 5000);
+    expect(notFound.exitCode).toBe(127);
+    expect(notFound.error).toBe("command not found (exit 127)");
+    expect(harnessError(notFound)).toBe(true);
+    expect(failed(notFound)).toBe(false);
+
+    const notExecutable = await runCommand("noexec", 'node -e "process.exit(126)"', dir, 5000);
+    expect(notExecutable.exitCode).toBe(126);
+    expect(harnessError(notExecutable)).toBe(true);
+    expect(failed(notExecutable)).toBe(false);
+
+    const spawnFailure = await runCommand("spawn", "echo hi", join(dir, "missing-dir"), 5000);
+    expect(spawnFailure.exitCode).toBeNull();
+    expect(spawnFailure.error).toBeDefined();
+    expect(harnessError(spawnFailure)).toBe(true);
+
+    const genuine = await runCommand("fail", 'node -e "process.exit(1)"', dir, 5000);
+    expect(genuine.exitCode).toBe(1);
+    expect(genuine.error).toBeUndefined();
+    expect(failed(genuine)).toBe(true);
+    expect(harnessError(genuine)).toBe(false);
+  });
+
+  it("settles a timed-out probe without waiting for inherited stdio and kills its tree", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "loadbearing-hang-"));
+    repos.push(dir);
+    writeFileSync(
+      join(dir, "survivor.js"),
+      'require("node:fs").writeFileSync(process.argv[2], String(process.pid));\nsetInterval(() => {}, 1000);\n',
+    );
+    writeFileSync(
+      join(dir, "spawner.js"),
+      [
+        'const { spawn } = require("node:child_process");',
+        'spawn(process.execPath, [require("node:path").join(__dirname, "survivor.js"), process.argv[2]], { detached: true, stdio: "inherit" });',
+        "setInterval(() => {}, 1000);",
+        "",
+      ].join("\n"),
+    );
+    const pidFile = join(dir, "survivor.pid");
+    const started = Date.now();
+    const run = await runCommand("hang", `node spawner.js ${JSON.stringify(pidFile)}`, dir, 1000);
+    const elapsed = Date.now() - started;
+
+    expect(elapsed).toBeLessThan(2000);
+    expect(run).toMatchObject({ timedOut: true, exitCode: null, error: "timed out after 1000 ms" });
+    expect(harnessError(run)).toBe(true);
+    expect(failed(run)).toBe(false);
+
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    await waitFor(() => !processAlive(pid), 1500);
+    const alive = processAlive(pid);
+    if (alive) process.kill(pid, "SIGKILL");
+    expect(alive).toBe(false);
+  }, 10_000);
+
+  it("times out an ordinary sleeper at about the configured duration", async () => {
+    const started = Date.now();
+    const run = await runCommand("sleep", "sleep 5", process.cwd(), 1000);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(run).toMatchObject({ timedOut: true, exitCode: null, error: "timed out after 1000 ms" });
+  });
+
+  it("classifies a reverted probe whose detached descendant hangs as probe-error within --timeout", async () => {
+    const config = makeConfig([{ name: "hang", run: "node probe.js", paths: ["src/**"] }]);
+    const repo = makeRepo({
+      "loadbearing.yml": config,
+      "probe.js": [
+        "const fs = require('node:fs');",
+        "const { spawn } = require('node:child_process');",
+        "const text = fs.readFileSync('src/app.js', 'utf8');",
+        "if (text.includes('new')) process.exit(0);",
+        'const code = "require(\'node:fs\').writeFileSync(process.env.LB_PID_FILE, String(process.pid));setInterval(() => {}, 1000);";',
+        "spawn(process.execPath, ['-e', code], { detached: true, stdio: 'inherit' });",
+        "setInterval(() => {}, 1000);",
+        "",
+      ].join("\n"),
+      "src/app.js": "old\n",
+    });
+    commit(repo, { "src/app.js": "new\n" });
+    const pidFile = join(repo, "survivor.pid");
+    const started = Date.now();
+    const result = spawnSync(
+      process.execPath,
+      [CLI, "check", "--base", "HEAD~1", "--json", "--timeout", "1"],
+      { cwd: repo, encoding: "utf8", timeout: 5000, env: { ...process.env, LB_PID_FILE: pidFile } },
+    );
+    const elapsed = Date.now() - started;
+
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    expect(elapsed).toBeLessThan(5000);
+    const report = JSON.parse(result.stdout) as {
+      summary: Record<string, number>;
+      clusters: Array<{ verdict: string; reason: string }>;
+    };
+    expect(report.summary).toEqual({ total: 1, necessary: 0, droppable: 0, unverifiable: 1 });
+    expect(report.clusters[0]).toMatchObject({ verdict: "unverifiable", reason: "probe-error" });
+
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    await waitFor(() => !processAlive(pid), 1500);
+    const alive = processAlive(pid);
+    if (alive) process.kill(pid, "SIGKILL");
+    expect(alive).toBe(false);
+  }, 15_000);
+
+  it("removes the worktree and stops the probe on SIGINT and SIGTERM", async () => {
+    for (const [signal, expectedCode] of [
+      ["SIGINT", 130],
+      ["SIGTERM", 143],
+    ] as const) {
+      const repo = makeInterruptRepo();
+      const isolated = mkdtempSync(join(tmpdir(), "loadbearing-tmp-"));
+      repos.push(isolated);
+      const pidFile = join(isolated, "probe.pid");
+      const child = spawn(process.execPath, [CLI, "check", "--base", "HEAD~1"], {
+        cwd: repo,
+        env: { ...process.env, TMPDIR: isolated, LB_PID_FILE: pidFile },
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      child.stdout?.resume();
+      child.stderr?.resume();
+      try {
+        expect(await waitFor(() => existsSync(pidFile), 4000)).toBe(true);
+        const probePid = Number(readFileSync(pidFile, "utf8"));
+        const started = Date.now();
+        process.kill(-child.pid!, signal);
+        const exit = await waitForExit(child, 5000);
+
+        expect(Date.now() - started).toBeLessThan(3000);
+        expect(exit).toMatchObject({ code: expectedCode, signal: null });
+        await waitFor(() => !processAlive(probePid), 1500);
+        const alive = processAlive(probePid);
+        if (alive) process.kill(probePid, "SIGKILL");
+        expect(alive).toBe(false);
+        expect(registeredWorktrees(repo)).toHaveLength(1);
+        expect(sandboxDirs(isolated)).toEqual([]);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            process.kill(-child.pid!, "SIGKILL");
+          } catch {
+            // Already gone.
+          }
+        }
+      }
+    }
+  }, 30_000);
+
+  it("retains the worktree on an interrupted run only with --keep-worktrees", async () => {
+    const repo = makeInterruptRepo();
+    const isolated = mkdtempSync(join(tmpdir(), "loadbearing-tmp-"));
+    repos.push(isolated);
+    const pidFile = join(isolated, "probe.pid");
+    const child = spawn(process.execPath, [CLI, "check", "--base", "HEAD~1", "--keep-worktrees"], {
+      cwd: repo,
+      env: { ...process.env, TMPDIR: isolated, LB_PID_FILE: pidFile },
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout?.resume();
+    child.stderr?.resume();
+    try {
+      expect(await waitFor(() => existsSync(pidFile), 4000)).toBe(true);
+      const probePid = Number(readFileSync(pidFile, "utf8"));
+      process.kill(-child.pid!, "SIGINT");
+      const exit = await waitForExit(child, 5000);
+
+      expect(exit).toMatchObject({ code: 130, signal: null });
+      await waitFor(() => !processAlive(probePid), 1500);
+      const alive = processAlive(probePid);
+      if (alive) process.kill(probePid, "SIGKILL");
+      expect(alive).toBe(false);
+      expect(sandboxDirs(isolated)).toHaveLength(2);
+      expect(registeredWorktrees(repo)).toHaveLength(3);
+    } finally {
+      for (const path of registeredWorktrees(repo).slice(1)) {
+        removeWorktree(repo, { path, parent: dirname(path) }, false);
+      }
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          process.kill(-child.pid!, "SIGKILL");
+        } catch {
+          // Already gone.
+        }
+      }
+    }
+    expect(sandboxDirs(isolated)).toEqual([]);
+    expect(registeredWorktrees(repo)).toHaveLength(1);
+  }, 20_000);
+});
+
 function seedFixture(): string {
   const repo = mkdtempSync(join(tmpdir(), "loadbearing-fixture-"));
   repos.push(repo);
@@ -576,6 +1092,104 @@ describe("clusters", () => {
     expect(mergeWithNextInFile(merged!, 0)).toBeNull();
   });
 });
+
+function makeConfig(
+  probes: Array<{ name: string; run: string; paths: string[] }>,
+  setup?: string,
+): string {
+  const lines = ["schema: loadbearing/config@1", "probes:"];
+  for (const probe of probes) {
+    lines.push(`  - name: ${probe.name}`);
+    lines.push(`    run: ${JSON.stringify(probe.run)}`);
+    lines.push("    paths:");
+    for (const path of probe.paths) lines.push(`      - ${JSON.stringify(path)}`);
+  }
+  if (setup !== undefined) {
+    lines.push("sandbox:");
+    lines.push(`  setup: ${JSON.stringify(setup)}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function makeInterruptRepo(): string {
+  const config = makeConfig([{ name: "hang", run: "node probe.js", paths: ["src/**"] }]);
+  const repo = makeRepo({
+    "loadbearing.yml": config,
+    "probe.js": [
+      "const fs = require('node:fs');",
+      "const text = fs.readFileSync('src/app.js', 'utf8');",
+      "if (text.includes('new')) process.exit(0);",
+      "fs.writeFileSync(process.env.LB_PID_FILE, String(process.pid));",
+      "setInterval(() => {}, 1000);",
+      "",
+    ].join("\n"),
+    "src/app.js": "old\n",
+  });
+  commit(repo, { "src/app.js": "new\n" });
+  return repo;
+}
+
+function sandboxDirs(root: string): string[] {
+  return readdirSync(root).filter((name) => name.startsWith("loadbearing-wt-"));
+}
+
+function registeredWorktrees(repo: string): string[] {
+  return execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: repo, encoding: "utf8" })
+    .split("\n")
+    .filter((line) => line.startsWith("worktree "))
+    .map((line) => line.slice("worktree ".length));
+}
+
+async function withTmpdir<T>(dir: string, action: () => Promise<T>): Promise<T> {
+  const previous = process.env.TMPDIR;
+  process.env.TMPDIR = dir;
+  try {
+    return await action();
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+  }
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await sleep(50);
+  }
+  return predicate();
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function processAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function waitForExit(
+  child: ChildProcess,
+  timeoutMs: number,
+): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  return new Promise((resolve, reject) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolve({ code: child.exitCode, signal: child.signalCode });
+      return;
+    }
+    const timer = setTimeout(() => reject(new Error("timed out waiting for CLI exit")), timeoutMs);
+    child.once("exit", (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal });
+    });
+  });
+}
 
 function configYaml(paths: string[]): string {
   return [

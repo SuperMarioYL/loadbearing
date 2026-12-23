@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import picomatch from "picomatch";
@@ -26,8 +26,10 @@ export type LoadedConfig = {
 
 export class ConfigError extends Error {}
 
-const CONFIG_FILES = ["loadbearing.yml", "loadbearing.yaml"] as const;
+/** Supported config filenames in discovery order. */
+export const CONFIG_FILES = ["loadbearing.yml", "loadbearing.yaml"] as const;
 const DEFAULT_TIMEOUT_SECONDS = 120;
+const ACCEPTED_CONFIG_KEYS = new Set(["schema", "probes", "sandbox", "timeout"]);
 
 const ProbeSchema = z.object({
   name: z.string().min(1),
@@ -59,6 +61,8 @@ export function loadConfig(root: string, explicitPath?: string): LoadedConfig {
   } catch (error) {
     throw new ConfigError(`cannot parse ${path}: ${messageOf(error)}`);
   }
+
+  assertKnownConfigKeys(raw, path);
 
   const parsed = ConfigSchema.safeParse(raw);
   if (!parsed.success) {
@@ -122,6 +126,14 @@ export function harnessError(run: CommandRun): boolean {
   return !passed(run) && !failed(run);
 }
 
+type ActiveProbe = { child: ReturnType<typeof spawn>; detached: boolean };
+const activeProbes = new Set<ActiveProbe>();
+
+/** Kill every probe process group still running (used by signal cleanup). */
+export function killActiveProbes(): void {
+  for (const probe of [...activeProbes]) killTree(probe.child, probe.detached);
+}
+
 /** Run one shell command in `cwd`, capturing its last 20 lines of output. */
 export async function runCommand(
   name: string,
@@ -138,6 +150,8 @@ export async function runCommand(
       detached,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    const active: ActiveProbe = { child, detached };
+    activeProbes.add(active);
 
     let output = "";
     const capture = (chunk: Buffer): void => {
@@ -149,18 +163,35 @@ export async function runCommand(
     child.stderr?.on("data", capture);
 
     let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killTree(child, detached);
-    }, timeoutMs);
-
+    let timer: NodeJS.Timeout | undefined;
     let settled = false;
     const finish = (run: CommandRun): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
+      activeProbes.delete(active);
       resolvePromise(run);
     };
+
+    timer = setTimeout(() => {
+      timedOut = true;
+      killTree(child, detached);
+      // A detached descendant can inherit stdout/stderr and keep the pipes
+      // open, so the child's `close` event may never arrive. Settle directly
+      // instead of waiting for it.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+      finish({
+        name,
+        run: command,
+        exitCode: null,
+        timedOut: true,
+        durationMs: Date.now() - started,
+        tail: tailLines(output),
+        error: `timed out after ${timeoutMs} ms`,
+      });
+    }, timeoutMs);
 
     child.on("error", (error) => {
       finish({
@@ -186,7 +217,9 @@ export async function runCommand(
           ? `timed out after ${timeoutMs} ms`
           : code === null && signal !== null
             ? `terminated by ${signal}`
-            : undefined,
+            : code === 126 || code === 127
+              ? harnessExitError(code)
+              : undefined,
       });
     });
   });
@@ -196,7 +229,8 @@ export function runProbe(probe: Probe, cwd: string, timeoutMs: number): Promise<
   return runCommand(probe.name, probe.run, cwd, timeoutMs);
 }
 
-function findConfig(root: string): string | undefined {
+/** First supported config file present at `root`, in discovery order. */
+export function findConfig(root: string): string | undefined {
   for (const name of CONFIG_FILES) {
     const candidate = resolve(root, name);
     if (existsSync(candidate)) return candidate;
@@ -211,15 +245,77 @@ function tailLines(text: string, limit = 20): string[] {
 }
 
 function killTree(child: { pid?: number; kill: (signal: NodeJS.Signals) => boolean }, detached: boolean): void {
-  if (detached && child.pid !== undefined) {
+  const pid = child.pid;
+  // Snapshot descendants before killing: a detached child is in its own process
+  // group and would otherwise be reparented away from the tree.
+  const descendants = pid === undefined ? [] : descendantPids(pid);
+  if (detached && pid !== undefined) {
     try {
-      process.kill(-child.pid, "SIGKILL");
-      return;
+      process.kill(-pid, "SIGKILL");
     } catch {
-      // Fall through to a plain kill.
+      // Fall through to plain kills.
     }
   }
-  child.kill("SIGKILL");
+  for (const descendant of descendants) {
+    try {
+      process.kill(descendant, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+  }
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    // Already gone.
+  }
+}
+
+/** PIDs of all processes below `rootPid`, best-effort; empty when ps fails. */
+function descendantPids(rootPid: number): number[] {
+  if (process.platform === "win32") return [];
+  let table: string;
+  try {
+    table = execFileSync("ps", ["-A", "-o", "pid=,ppid="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch {
+    return [];
+  }
+
+  const children = new Map<number, number[]>();
+  for (const line of table.split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+    if (match === null) continue;
+    const pid = Number(match[1]);
+    const ppid = Number(match[2]);
+    const siblings = children.get(ppid);
+    if (siblings === undefined) children.set(ppid, [pid]);
+    else siblings.push(pid);
+  }
+
+  const found: number[] = [];
+  const queue = [...(children.get(rootPid) ?? [])];
+  while (queue.length > 0) {
+    const pid = queue.shift()!;
+    found.push(pid);
+    queue.push(...(children.get(pid) ?? []));
+  }
+  return found;
+}
+
+function harnessExitError(code: number): string {
+  return code === 127 ? "command not found (exit 127)" : "command not executable (exit 126)";
+}
+
+function assertKnownConfigKeys(raw: unknown, path: string): void {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return;
+  const unknown = Object.keys(raw).filter((key) => !ACCEPTED_CONFIG_KEYS.has(key));
+  if (unknown.length === 0) return;
+  const label = unknown.length === 1 ? "key" : "keys";
+  throw new ConfigError(
+    `invalid config ${path}: unknown top-level ${label} ${unknown.map((key) => `"${key}"`).join(", ")}`,
+  );
 }
 
 function messageOf(error: unknown): string {
