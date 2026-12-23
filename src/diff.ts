@@ -17,6 +17,13 @@ export type UnsupportedKind = "rename" | "binary" | "submodule" | "mode" | "merg
 /** One `diff --git` section. */
 export type DiffFile = {
   file: string;
+  /**
+   * Section header lines exactly as git emitted them before `---`/`+++`
+   * (`diff --git`, `index`, `new file mode`, `deleted file mode`, `old mode`,
+   * `new mode`, ...). A reassembled patch emits these first so reverse-apply
+   * restores the exact file type and mode.
+   */
+  rawHeaders: string[];
   /** Raw `---` token, kept verbatim so a patch can be reassembled for `git apply`. */
   oldHeader: string;
   /** Raw `+++` token. */
@@ -89,6 +96,7 @@ export function parseDiff(text: string): DiffFile[] {
       if (file !== null && file !== "") {
         files.push({
           file,
+          rawHeaders: current.rawHeaders,
           oldHeader: current.oldHeader ?? "",
           newHeader: current.newHeader ?? "",
           hunks: [],
@@ -108,6 +116,7 @@ export function parseDiff(text: string): DiffFile[] {
 
     files.push({
       file,
+      rawHeaders: current.rawHeaders,
       oldHeader: current.oldHeader,
       newHeader: current.newHeader,
       hunks: current.hunks.map((parsed, index) => ({
@@ -125,7 +134,7 @@ export function parseDiff(text: string): DiffFile[] {
   for (const line of lines) {
     if (line.startsWith("diff --git ")) {
       finishSection();
-      section = { gitLine: line, hunks: [] };
+      section = { gitLine: line, rawHeaders: [line], hunks: [] };
       continue;
     }
     if (section === null) continue;
@@ -156,11 +165,16 @@ export function parseDiff(text: string): DiffFile[] {
       continue;
     }
 
-    if (section.oldHeader === undefined && line.startsWith("--- ")) {
-      section.oldHeader = line.slice(4);
+    if (section.oldHeader === undefined) {
+      if (line.startsWith("--- ")) {
+        section.oldHeader = line.slice(4);
+      } else if (line !== "") {
+        // Everything between `diff --git` and `---` is an extended header.
+        section.rawHeaders.push(line);
+      }
       continue;
     }
-    if (section.oldHeader !== undefined && section.newHeader === undefined && line.startsWith("+++ ")) {
+    if (section.newHeader === undefined && line.startsWith("+++ ")) {
       section.newHeader = line.slice(4);
     }
   }
@@ -190,6 +204,7 @@ type PendingHunk = {
 
 type PendingSection = {
   gitLine: string;
+  rawHeaders: string[];
   oldHeader?: string;
   newHeader?: string;
   hunks: PendingHunk[];

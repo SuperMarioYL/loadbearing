@@ -1,11 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import picomatch from "picomatch";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildDiffClusters, mergeWithNextInFile } from "../src/cluster";
 import { normaliseDiffPath, parseDiff, readDiff } from "../src/diff";
+import { buildClusterPatch } from "../src/sandbox";
 import { runCheck } from "../src/verdict";
 
 const repos: string[] = [];
@@ -37,6 +38,10 @@ describe("parseDiff", () => {
 
     expect(files).toHaveLength(1);
     expect(files[0]!.file).toBe("src/alpha.js");
+    expect(files[0]!.rawHeaders).toEqual([
+      "diff --git a/src/alpha.js b/src/alpha.js",
+      "index 1111111..2222222 100644",
+    ]);
     expect(files[0]!.oldHeader).toBe("a/src/alpha.js");
     expect(files[0]!.newHeader).toBe("b/src/alpha.js");
     expect(files[0]!.hunks.map((hunk) => hunk.id)).toEqual(["src/alpha.js#1", "src/alpha.js#2"]);
@@ -108,6 +113,7 @@ describe("parseDiff", () => {
     const files = parseDiff(diff);
 
     expect(files[0]!.file).toBe("src/gone.js");
+    expect(files[0]!.rawHeaders).toContain("deleted file mode 100644");
     expect(files[0]!.hunks[0]!.id).toBe("src/gone.js#1");
     expect(files[0]!.hunks[0]).toMatchObject({ oldStart: 1, oldLines: 2, newStart: 0, newLines: 0 });
   });
@@ -128,6 +134,63 @@ describe("parseDiff", () => {
 
     expect(file).toMatchObject({ file: "vendor/lib", unsupported: "submodule" });
     expect(file!.hunks).toEqual([]);
+  });
+
+  it("keeps raw section headers for deleted executables, symlinks and mode changes", () => {
+    const diff = [
+      "diff --git a/bin/tool.sh b/bin/tool.sh",
+      "deleted file mode 100755",
+      "index 4163036..0000000",
+      "--- a/bin/tool.sh",
+      "+++ /dev/null",
+      "@@ -1,2 +0,0 @@",
+      "-#!/bin/sh",
+      "-echo hi",
+      "diff --git a/bin/alias.sh b/bin/alias.sh",
+      "deleted file mode 120000",
+      "index 24fd12a..0000000",
+      "--- a/bin/alias.sh",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-tool.sh",
+      "\\ No newline at end of file",
+      "diff --git a/mode.sh b/mode.sh",
+      "old mode 100644",
+      "new mode 100755",
+      "index 5626abf..814f4a4",
+      "--- a/mode.sh",
+      "+++ b/mode.sh",
+      "@@ -1 +1,2 @@",
+      " one",
+      "+two",
+      "",
+    ].join("\n");
+
+    const files = parseDiff(diff);
+
+    expect(files.map((file) => [file.file, file.rawHeaders])).toEqual([
+      [
+        "bin/tool.sh",
+        ["diff --git a/bin/tool.sh b/bin/tool.sh", "deleted file mode 100755", "index 4163036..0000000"],
+      ],
+      [
+        "bin/alias.sh",
+        ["diff --git a/bin/alias.sh b/bin/alias.sh", "deleted file mode 120000", "index 24fd12a..0000000"],
+      ],
+      [
+        "mode.sh",
+        [
+          "diff --git a/mode.sh b/mode.sh",
+          "old mode 100644",
+          "new mode 100755",
+          "index 5626abf..814f4a4",
+        ],
+      ],
+    ]);
+    expect(files[0]!.file).toBe("bin/tool.sh");
+    expect(files[0]!.hunks[0]!.patch.startsWith("@@ -1,2 +0,0 @@\n")).toBe(true);
+    expect(files[2]!.unsupported).toBeUndefined();
+    expect(files[2]!.hunks[0]!.id).toBe("mode.sh#1");
   });
 });
 
@@ -175,6 +238,46 @@ describe("readDiff", () => {
     const clusters = buildDiffClusters(files);
     expect(clusters).toHaveLength(6);
     expect(clusters.every((cluster) => cluster.hunkIds.length === 1)).toBe(true);
+
+    // Each one-hunk cluster reassembles into a patch block carrying just that hunk.
+    for (const cluster of clusters) {
+      const patch = buildClusterPatch(files, cluster.hunkIds);
+      const hunk = hunks.find((candidate) => candidate.id === cluster.hunkIds[0])!;
+      expect(patch).toContain(hunk.patch);
+      expect(patch.match(/^@@ /gm)).toHaveLength(1);
+    }
+  });
+
+  it("retains git's deleted-file mode and type headers in real diffs", () => {
+    const repo = makeRepo({
+      "bin/tool.sh": "#!/bin/sh\necho hi\n",
+      "mode.sh": "one\n",
+    });
+    chmodSync(join(repo, "bin/tool.sh"), 0o755);
+    symlinkSync("tool.sh", join(repo, "bin/alias.sh"));
+    git(repo, ["add", "-A"]);
+    git(repo, ["commit", "-q", "-m", "modes"]);
+
+    rmSync(join(repo, "bin/tool.sh"));
+    rmSync(join(repo, "bin/alias.sh"));
+    chmodSync(join(repo, "mode.sh"), 0o755);
+    writeFileSync(join(repo, "mode.sh"), "one\ntwo\n");
+    git(repo, ["add", "-A"]);
+    git(repo, ["commit", "-q", "-m", "drop tools and change mode"]);
+
+    const files = readDiff("HEAD~1", repo);
+    const tool = files.find((file) => file.file === "bin/tool.sh")!;
+    const alias = files.find((file) => file.file === "bin/alias.sh")!;
+    const mode = files.find((file) => file.file === "mode.sh")!;
+
+    expect(tool.rawHeaders[0]).toBe("diff --git a/bin/tool.sh b/bin/tool.sh");
+    expect(tool.rawHeaders).toContain("deleted file mode 100755");
+    expect(alias.rawHeaders).toContain("deleted file mode 120000");
+    expect(mode.rawHeaders).toEqual(
+      expect.arrayContaining(["diff --git a/mode.sh b/mode.sh", "old mode 100644", "new mode 100755"]),
+    );
+    expect(mode.unsupported).toBeUndefined();
+    expect(mode.hunks[0]!.id).toBe("mode.sh#1");
   });
 
   it("handles new files, deletions and paths with spaces, quotes, backslashes or non-ASCII", () => {
