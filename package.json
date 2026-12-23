@@ -1,6 +1,6 @@
 {
   "name": "loadbearing-gate",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Revert-probe necessity gate for agent-authored pull requests",
   "keywords": [
     "code-review",
